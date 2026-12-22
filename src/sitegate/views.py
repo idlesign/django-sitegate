@@ -22,15 +22,9 @@ def verify_email(request: HttpRequest, code: str, redirect_to: str = None) -> Ht
     :param redirect_to:
 
     """
-    success = False
-
     confirmation = EmailConfirmation.objects.filter(code=code, expired=False).first()
 
-    if confirmation is not None:
-        confirmation.activate()
-        success = True
-
-    if success:
+    if confirmation is not None and confirmation.activate():
         messages.success(request, SIGNUP_VERIFY_EMAIL_SUCCESS_TEXT, 'success')
     else:
         messages.error(request, SIGNUP_VERIFY_EMAIL_ERROR_TEXT, 'danger error')

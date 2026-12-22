@@ -11,6 +11,8 @@ SIGNIN_DISABLED_TEXT = getattr(settings, 'SITEGATE_SIGNIN_DISABLED_TEXT', _('Sig
 SIGNUP_ENABLED = getattr(settings, 'SITEGATE_SIGNUP_ENABLED', True)
 SIGNUP_DISABLED_TEXT = getattr(settings, 'SITEGATE_SIGNUP_DISABLED_TEXT', _('Sign up is disabled.'))
 
+SIGNUP_VERIFY_EMAIL_TIMEOUT = getattr(settings, "SITEGATE_SIGNUP_VERIFY_EMAIL_TIMEOUT", 3 * 24 * 60 * 60)
+
 SIGNUP_VERIFY_EMAIL_NOTICE = getattr(
     settings, 'SITEGATE_SIGNUP_VERIFY_EMAIL_NOTICE',
     _('Congratulations! You\'re almost done with the registration. Please check your mailbox '

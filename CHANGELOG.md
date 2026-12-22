@@ -1,7 +1,9 @@
 # django-sitegate changelog
 
 ### Unreleased
+* ++ Add EmailConfirmation.cleanup(ago=...) to remove abandoned registrations.
 * ** Bind OAuth state to the initiating session to prevent login CSRF (kudos bakayaroww).
+* ** Expire email confirmation codes after 3 days by default and revoke outstanding codes on activation (kudos bakayaroww).
 
 ### v1.5.0 [2026-11-17]
 * ++ Added form_bootstrap5 and form_daisyui templates for signin/signup flows (remote sign in variants included).

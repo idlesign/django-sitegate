@@ -3,10 +3,13 @@ from typing import Optional
 from uuid import uuid4
 
 from django.conf import settings
-from django.db import models, IntegrityError
+from django.contrib.auth import get_user_model
+from django.db import models, IntegrityError, transaction
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from etc.models import InheritedModel
+
+from . import settings as sitegate_settings
 
 if False:  # pragma: nocover
     from django.contrib.auth.models import User  # noqa
@@ -135,14 +138,66 @@ class EmailConfirmation(InheritedModel, ModelWithCode):
         new_code.save(force_insert=True)
         return new_code
 
-    def activate(self):
-        self.expired = True
-        self.time_accepted = timezone.now()
-        self.save()
+    @classmethod
+    def _get_valid_codes(cls) -> models.QuerySet:
+        timeout = timedelta(seconds=sitegate_settings.SIGNUP_VERIFY_EMAIL_TIMEOUT)
+        return cls.objects.filter(expired=False, time_created__gt=timezone.now() - timeout)
 
-        user = self.user
+    @classmethod
+    def is_valid(cls, code: str) -> bool:
+        """Return whether the code is unused and within its lifetime."""
+        return cls._get_valid_codes().filter(code=code).exists()
+
+    @transaction.atomic
+    def activate(self) -> bool:
+        """Activate the user once and expire all their outstanding codes."""
+        # Serialize attempts with different codes for the same account.
+        user = get_user_model()._base_manager.select_for_update().filter(pk=self.user_id).first()
+
+        if user is None:
+            return False
+
+        valid = self._get_valid_codes().filter(pk=self.pk, user_id=user.pk, code=self.code)
+        accepted = timezone.now()
+
+        if not valid.update(expired=True, time_accepted=accepted):
+            return False
+
+        EmailConfirmation.objects.filter(user=user, expired=False).update(expired=True)
+
         user.is_active = True
-        user.save()
+        user.save(update_fields=["is_active"])
+
+        self.user = user
+        self.expired = True
+        self.time_accepted = accepted
+        return True
+
+    @classmethod
+    @transaction.atomic
+    def cleanup(cls, *, ago: int) -> int:
+        """Delete abandoned accounts with only expired codes older than `ago` days. Return the account count."""
+
+        if not isinstance(ago, int) or isinstance(ago, bool) or ago <= 0:
+            raise ValueError("ago must be a positive integer (days)")
+
+        cutoff = timezone.now() - timedelta(days=ago)
+        user_model = get_user_model()
+        codes = cls.objects.filter(user_id=models.OuterRef("pk"))
+        valid = cls._get_valid_codes().filter(user_id=models.OuterRef("pk"))
+        candidates = user_model._base_manager.filter(
+            models.Exists(codes),
+            ~models.Exists(codes.filter(time_accepted__isnull=False)),
+            ~models.Exists(codes.filter(time_created__gte=cutoff)),
+            ~models.Exists(valid),
+            is_active=False,
+            last_login__isnull=True,
+        )
+
+        # Lock the same rows as activate() and recheck eligibility before cascading.
+        user_ids = list(candidates.select_for_update().order_by("pk").values_list("pk", flat=True))
+        _, deleted = candidates.filter(pk__in=user_ids).delete()
+        return deleted.get(user_model._meta.label, 0)
 
 
 class RemoteRecord(ModelWithCode):
