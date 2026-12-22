@@ -43,6 +43,13 @@ You're done. Now your site visitors have an e-mail + password form to register a
 
 You can configure **sitegate** to allow users to log in with remote services.
 
+!!! note "Session cookies for OAuth"
+
+    For providers that return the authorization code via GET (GitHub, GitLab, Discord, Slack and Twitch),
+    keep Django's default `SESSION_COOKIE_SAMESITE = "Lax"` in `settings.py`.
+    With `"Strict"`, the browser omits the session cookie on the cross-site redirect back to your site.
+    Sitegate then rejects the callback because it cannot match `state` to the session that started sign-in.
+
 1. Put `sitegates.py` file in one of your applications:
 
 ```python

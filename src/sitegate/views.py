@@ -1,11 +1,15 @@
 from django.contrib import messages
 from django.http import HttpRequest, HttpResponse, HttpResponseBadRequest, HttpResponseNotAllowed
 from django.shortcuts import redirect
+from django.utils.crypto import constant_time_compare
 from django.views.decorators.csrf import requires_csrf_token
 
 from .models import EmailConfirmation, RemoteRecord
 from .settings import SIGNUP_VERIFY_EMAIL_ERROR_TEXT, SIGNUP_VERIFY_EMAIL_SUCCESS_TEXT
 from .utils import get_registered_remotes
+
+
+_SESSION_TICKET = "sitegate_remote_ticket"
 
 
 def verify_email(request: HttpRequest, code: str, redirect_to: str = None) -> HttpResponse:
@@ -40,7 +44,7 @@ def verify_email(request: HttpRequest, code: str, redirect_to: str = None) -> Ht
 @requires_csrf_token
 def remote_auth(request: HttpRequest, alias: str) -> HttpResponse:
     """Performs an authorization using data from a remote.
-    
+
     For a user which is anonymous or not yet linked to target remote.
 
     :param request:
@@ -86,7 +90,7 @@ def remote_auth(request: HttpRequest, alias: str) -> HttpResponse:
 
     code = remote.get_code_from_data(data)
 
-    if not code:
+    if not code or not constant_time_compare(code, request.session.get(_SESSION_TICKET, "")):
         return remote.redirect()
 
     manager = RemoteRecord.objects
@@ -94,6 +98,7 @@ def remote_auth(request: HttpRequest, alias: str) -> HttpResponse:
     remote_record = manager.filter(
         code=code,
         remote=alias,
+        remote_id__isnull=True,
     ).select_related('user').first()
 
     if not remote_record:
@@ -106,6 +111,8 @@ def remote_auth(request: HttpRequest, alias: str) -> HttpResponse:
     if user != request_user:
         # in case someone tries to mess with us
         return remote.redirect()
+
+    del request.session[_SESSION_TICKET]
 
     user_data = remote.get_user_data(request, data=data)
 
@@ -145,20 +152,24 @@ def remote_auth_start(request: HttpRequest, alias: str) -> HttpResponse:
     if not remote:
         return HttpResponseBadRequest()
 
-    user = request.user
+    user = None if request.user.is_anonymous else request.user
+    record = None
 
-    if user.is_anonymous:
-        user = None
+    if user is not None:
+        record = RemoteRecord.objects.filter(user=user, remote=alias).first()
+
+    if record is None:
+        record = RemoteRecord.add(remote=alias, user=user)
+
+    elif record.remote_id is not None:
+        return remote.redirect()
 
     else:
-        if RemoteRecord.objects.filter(user=user, remote=alias).exists():
-            # local user profile is already signe in and linked to this remote
-            return remote.redirect()
+        # A pending link may belong to a session that no longer exists.
+        record.code = record.generate_code()
+        record.save(update_fields=["code"])
 
-    # create a record bound to an unregistered or unlinked user
-    record = RemoteRecord.add(
-        remote=alias,
-        user=user,
-    )
+    if remote.uses_tickets:
+        request.session[_SESSION_TICKET] = record.code
 
     return remote.auth_start(request, ticket=record.code)

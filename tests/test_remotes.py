@@ -1,17 +1,28 @@
 import hashlib
 import hmac
 import logging
+from collections.abc import Callable
 from datetime import timedelta
 from time import time
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from django.contrib.auth.models import User
+from django.test import Client
 from django.urls import reverse
 from django.utils.timezone import now
 
 from sitegate.models import RemoteRecord
 from sitegate.signin_flows.remotes.base import Remote, UserData
 from sitegate.utils import get_registered_remotes
+
+
+def start_remote_auth(client: Client, remote: Remote) -> str:
+    """Return the state sent to the provider."""
+    response = client.post(remote.url_auth_start)
+    assert response.status_code == 302
+    return parse_qs(urlsplit(response.url).query)["state"][0]
 
 
 def test_links(request_client):
@@ -180,19 +191,24 @@ def test_common(alias, data_url, data_response, request_client, response_mock, u
     })
     assert response.status_code == 302
 
-    # users from record and request do not match
+    # The user signed in locally while the remote login was pending.
+    client.logout()
+    state = start_remote_auth(client, remote)
     user_2 = user_create()
-    client_2 = request_client(user=user_2)
-    response = client_2.post(remote.url_auth_continue, data={
-        'state': record.code,
-    })
-    assert response.status_code == 302
+    client.force_login(user_2)
 
-    # user data fetch fail
-    response = client.post(remote.url_auth_continue, data={
-        'state': record.code,
-    })
-    assert response.status_code == 302
+    with patch.object(remote, "get_user_data", return_value=None) as fetch:
+        client.post(remote.url_auth_continue, data={"state": state})
+        fetch.assert_not_called()
+
+    client.logout()
+    state = start_remote_auth(client, remote)
+
+    with response_mock(f"GET {data_url} -> 403"):
+        response = client.post(remote.url_auth_continue, data={"state": state})
+        assert response.status_code == 302
+
+    assert "_auth_user_id" not in client.session
 
     # pick up a previous record
     record_2_accepted = now()
@@ -200,13 +216,16 @@ def test_common(alias, data_url, data_response, request_client, response_mock, u
     record_2.save()
 
     data_response = data_response.replace('"xx1"', '"xx2"')
+    state = start_remote_auth(client, remote)
 
     with response_mock(f'GET {data_url} -> 200:{data_response}'):
         response = client.post(remote.url_auth_continue, data={
             'access_token': 'dummy2',
-            'state': record.code,
+            "state": state,
         })
         assert response.status_code == 302
+
+    assert int(client.session["_auth_user_id"]) == user_2.id
     record_2.refresh_from_db()
     assert record_2.time_accepted > record_2_accepted
     assert record_2.user == user_2
@@ -220,7 +239,7 @@ def test_auth_remote_start(user_create, request_client):
 
     # test auth start authorized and already linked
     user_2 = user_create()
-    record = RemoteRecord(remote=alias, user=user_2)
+    record = RemoteRecord(remote=alias, user=user_2, remote_id="linked")
     record.save()
 
     client = request_client(user=user_2)
@@ -229,6 +248,7 @@ def test_auth_remote_start(user_create, request_client):
 
     response = client.post(remote.url_auth_start)
     assert response.status_code == 302
+    assert response.url == "/"
 
     # auth start unknown remote alias
     response = client.post('/rauth/bogus/start/')
@@ -302,6 +322,67 @@ def test_callback_replay_after_rotation(request_client, response_mock):
 
     assert response.status_code == 302
     assert '_auth_user_id' not in client.session
+
+
+def test_reject_callback_from_another_session(request_client: Callable[..., Client]) -> None:
+    remote = get_registered_remotes()["github"]
+    initiator = request_client()
+    other = request_client()
+    callback = {"code": "gh-code", "state": start_remote_auth(initiator, remote)}
+
+    with patch.object(remote, "get_user_data", return_value=None) as fetch:
+        other.get(remote.url_auth_continue, data=callback)
+        fetch.assert_not_called()
+
+        other_state = start_remote_auth(other, remote)
+        other.get(remote.url_auth_continue, data=callback)
+        fetch.assert_not_called()
+        assert "_auth_user_id" not in other.session
+
+        initiator.get(remote.url_auth_continue, data=callback)
+        fetch.assert_called_once()
+
+        fetch.reset_mock()
+        initiator.get(remote.url_auth_continue, data=callback)
+        fetch.assert_not_called()
+
+        other.get(remote.url_auth_continue, data={"code": "other", "state": other_state})
+        fetch.assert_called_once()
+
+
+def test_only_latest_oauth_ticket_is_valid(request_client: Callable[..., Client]) -> None:
+    client = request_client()
+    github = get_registered_remotes()["github"]
+    yandex = get_registered_remotes()["yandex"]
+    old_state = start_remote_auth(client, github)
+    state = start_remote_auth(client, yandex)
+
+    with patch.object(github, "get_user_data", return_value=None) as fetch:
+        client.get(github.url_auth_continue, data={"code": "gh-code", "state": old_state})
+        fetch.assert_not_called()
+
+    with patch.object(yandex, "get_user_data", return_value=None) as fetch:
+        client.post(yandex.url_auth_continue, data={"state": state})
+        fetch.assert_called_once()
+
+
+def test_restart_pending_link_in_new_session(request_client: Callable[..., Client], user: User) -> None:
+    remote = get_registered_remotes()["yandex"]
+    first = request_client(user=user)
+    second = request_client(user=user)
+    state = start_remote_auth(first, remote)
+
+    with patch.object(remote, "get_user_data", return_value=None) as fetch:
+        second.post(remote.url_auth_continue, data={"state": state})
+        fetch.assert_not_called()
+
+        new_state = start_remote_auth(second, remote)
+        assert new_state != state
+        first.post(remote.url_auth_continue, data={"state": state})
+        fetch.assert_not_called()
+
+        second.post(remote.url_auth_continue, data={"state": new_state})
+        fetch.assert_called_once()
 
 
 def test_github(request_client, response_mock):
